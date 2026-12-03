@@ -27,6 +27,7 @@ env:
   GH_TOKEN: ${{ github.token }}
   OPENMONO_REPO: anomalyco/openmono
   OPENMONO_ASSET: OpenMonoNerd
+  OPENMONO_PLAIN_ASSET: OpenMono # plain OpenMono: source of the Medium / SemiBold weights
   MAPLE_REPO: subframe7536/maple-font
   MAPLE_ASSET: MapleMonoNormal-NF-CN-unhinted
   MAPLE_PREFIX: MapleMonoNormal-NF-CN
@@ -119,21 +120,31 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p src
-          gh release download "$OPENMONO_TAG" -R "$OPENMONO_REPO" -p "$OPENMONO_ASSET-*.zip" -D src
+          gh release download "$OPENMONO_TAG" -R "$OPENMONO_REPO" -p "$OPENMONO_ASSET-*.zip" -p "$OPENMONO_PLAIN_ASSET-*.zip" -D src
           gh release download "$MAPLE_TAG" -R "$MAPLE_REPO" -p "$MAPLE_ASSET.zip" -p "$MAPLE_ASSET.sha256" -D src
           echo "$(tr -d ' \r\n' < "src/$MAPLE_ASSET.sha256")  src/$MAPLE_ASSET.zip" | sha256sum -c -
 
           unzip -q src/"$OPENMONO_ASSET"-*.zip -d src/openmono
+          # only the 4 styles we need (Medium / SemiBold + italics) from the 90-style plain OpenMono package
+          PLAIN_ZIP="$(ls src/"$OPENMONO_PLAIN_ASSET"-*.zip | head -n 1)"
+          mapfile -t PLAIN_TTFS < <(unzip -Z1 "$PLAIN_ZIP" | grep -E "(^|/)$OPENMONO_PLAIN_ASSET-(Medium|SemiBold)(Italic)?\.ttf$")
+          if (( ${#PLAIN_TTFS[@]} != 4 )); then
+            echo "::error::Expected 4 Medium / SemiBold TTFs in $PLAIN_ZIP, found ${#PLAIN_TTFS[@]}: ${PLAIN_TTFS[*]}"
+            exit 1
+          fi
+          unzip -q "$PLAIN_ZIP" "${PLAIN_TTFS[@]}" -d src/plain
           unzip -q "src/$MAPLE_ASSET.zip" -d src/maple
 
           BASE_FILE="$(find src/openmono -name "$OPENMONO_ASSET-Regular.ttf" | head -n 1)"
+          PLAIN_FILE="$(find src/plain -name "$OPENMONO_PLAIN_ASSET-Medium.ttf" | head -n 1)"
           DONOR_FILE="$(find src/maple -name "$MAPLE_PREFIX-Regular.ttf" | head -n 1)"
-          if [[ -z "$BASE_FILE" || -z "$DONOR_FILE" ]]; then
-            echo "::error::Upstream release layout changed: cannot find the Regular TTFs"
+          if [[ -z "$BASE_FILE" || -z "$PLAIN_FILE" || -z "$DONOR_FILE" ]]; then
+            echo "::error::Upstream release layout changed: cannot find the source TTFs"
             exit 1
           fi
           {
             echo "BASE_DIR=$(dirname "$BASE_FILE")"
+            echo "PLAIN_DIR=$(dirname "$PLAIN_FILE")"
             echo "DONOR_DIR=$(dirname "$DONOR_FILE")"
             echo "OPENMONO_LICENSES=$(find src/openmono -type d -name licenses | head -n 1)"
           } >> "$GITHUB_ENV"
@@ -142,6 +153,7 @@ jobs:
         run: |
           python -I -X utf8 build_openmaple.py \
             --base-dir "$BASE_DIR" \
+            --plain-dir "$PLAIN_DIR" \
             --donor-dir "$DONOR_DIR" \
             --donor-prefix "$MAPLE_PREFIX" \
             --out-dir "dist/$FUSION_ID" \
@@ -156,12 +168,16 @@ jobs:
           from fontTools.ttLib import TTFont
           out = pathlib.Path("dist") / os.environ["FUSION_ID"]
           files = sorted(out.glob("*.ttf"))
-          assert len(files) == 4, files
+          assert len(files) == 8, files
+          ref = TTFont(out / f"{os.environ['FUSION_ID']}-Regular.ttf")
+          ref_w = {cp: ref["hmtx"][g][0] for cp, g in ref.getBestCmap().items()}
           for p in files:
               f = TTFont(p)
               cmap, hm = f.getBestCmap(), f["hmtx"].metrics
+              width_mismatch = [cp for cp, g in cmap.items() if cp in ref_w and hm[g][0] != ref_w[cp]]
               checks = {
-                  "family name": f["name"].getDebugName(1) == os.environ["FUSION_NAME"],
+                  "typographic family name": f["name"].getDebugName(16) == os.environ["FUSION_NAME"],
+                  "legacy family name": f["name"].getDebugName(1).startswith(os.environ["FUSION_NAME"]),
                   "glyph count < 65535": f["maxp"].numGlyphs < 65535,
                   "'A' is 600 wide": hm[cmap[ord("A")]][0] == 600,
                   "CJK U+6211 is 1200 wide": ord("我") in cmap and hm[cmap[ord("我")]][0] == 1200,
@@ -169,6 +185,8 @@ jobs:
                   "Nerd icon U+E0A0 kept": 0xE0A0 in cmap,
                   "xAvgCharWidth == 600": f["OS/2"].xAvgCharWidth == 600,
                   "isFixedPitch": f["post"].isFixedPitch == 1,
+                  "same cell widths as Regular": not width_mismatch,
+                  "covers every Regular code point": set(ref_w) <= set(cmap),
               }
               failed = [k for k, ok in checks.items() if not ok]
               print(f"{p.name}: {f['maxp'].numGlyphs} glyphs, {len(cmap)} code points", "FAILED: " + ", ".join(failed) if failed else "OK")
