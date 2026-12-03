@@ -15,16 +15,25 @@ wins, the donor only adds code points the base lacks), re-done with fontTools + 
   * OS/2 code-page / Unicode ranges are extended, xAvgCharWidth and isFixedPitch are
     kept monospace-friendly, and the family is renamed (OFL: no Reserved Font Name reuse).
 
-Weights: OpenMono Nerd only ships Regular / Bold (+ italics). Medium (500) and SemiBold (600)
-are built from plain OpenMono of that weight, with the Nerd glyphs (icons, braille, ...)
-copied unchanged from OpenMono Nerd (icons are weight-independent), then filled with
-Maple Mono of the same weight.
+Weights 100-800: OpenMono Nerd only ships Regular / Bold (+ italics). Every other weight is
+built from plain OpenMono of that weight and made to match OpenMono Nerd:
+
+  * what OpenMono Nerd changes is found by comparing it with plain OpenMono of the same
+    style (Regular / Bold / italics);
+  * symbols OpenMono Nerd draws in one cell instead of two (arrows, dashes, geometric
+    shapes, ...) use plain OpenMono's own single-cell alternate (its NWID feature) of the
+    same weight, so their stroke weight matches the text;
+  * Nerd glyphs (icons, braille, Powerline, ...) are copied unchanged from OpenMono Nerd
+    Regular (weights 100-500) or Bold (600-800): icons are weight-independent;
+  * Maple Mono of the same weight fills the CJK gaps.
+
+Every style ends up with the same character set and the same cell widths.
 
 Run (no install needed):
   uv run --no-project --with fonttools==4.69.1 --with skia-pathops==0.9.2 \
       python -I -X utf8 build_openmaple.py \
       --base-dir  <folder with OpenMonoNerd-*.ttf> \
-      --plain-dir <folder with OpenMono-*.ttf>       (optional: enables Medium / SemiBold) \
+      --plain-dir <folder with OpenMono-*.ttf>       (optional: enables the other weights) \
       --donor-dir <folder with MapleMonoNormal-NF-CN-*.ttf> \
       --out-dir   fonts
 """
@@ -48,27 +57,39 @@ PS_FAMILY = "OpenMapleMono"
 
 
 class Style(NamedTuple):
-    out: str               # output file style, e.g. "MediumItalic"
-    base_kind: str         # "nerd" = OpenMonoNerd-<base_style>, "plain" = OpenMono-<base_style>
-    base_style: str
-    icons_from: Optional[str]  # OpenMonoNerd style to copy Nerd glyphs from (plain bases only)
-    donor_style: str       # Maple style
-    legacy_suffix: str     # appended to FAMILY for name ID 1 (GDI's 4-style family model)
-    legacy_sub: str        # name ID 2
-    typo_sub: str          # name ID 17 (and the style part of the full name)
+    out: str                  # output file style, e.g. "MediumItalic"
+    base_kind: str            # "nerd" = OpenMonoNerd-<out>, "plain" = OpenMono-<out>
+    nerd_style: Optional[str]  # OpenMonoNerd style to take Nerd glyphs from (plain bases only)
+    legacy_suffix: str        # appended to FAMILY for name ID 1 (GDI's 4-style family model)
+    legacy_sub: str           # name ID 2
+    typo_sub: str             # name ID 17 (and the style part of the full name)
 
 
-STYLES = [
-    Style("Regular", "nerd", "Regular", None, "Regular", "", "Regular", "Regular"),
-    Style("Italic", "nerd", "Italic", None, "Italic", "", "Italic", "Italic"),
-    Style("Medium", "plain", "Medium", "Regular", "Medium", " Medium", "Regular", "Medium"),
-    Style("MediumItalic", "plain", "MediumItalic", "Italic", "MediumItalic", " Medium", "Italic", "Medium Italic"),
-    Style("SemiBold", "plain", "SemiBold", "Bold", "SemiBold", " SemiBold", "Regular", "SemiBold"),
-    Style("SemiBoldItalic", "plain", "SemiBoldItalic", "BoldItalic", "SemiBoldItalic", " SemiBold", "Italic",
-          "SemiBold Italic"),
-    Style("Bold", "nerd", "Bold", None, "Bold", "", "Bold", "Bold"),
-    Style("BoldItalic", "nerd", "BoldItalic", None, "BoldItalic", "", "Bold Italic", "Bold Italic"),
-]
+# (weight name, OS/2 weight); Maple Mono has no 900, so the family stops at 800
+WEIGHTS = [("Thin", 100), ("ExtraLight", 200), ("Light", 300), ("Regular", 400),
+           ("Medium", 500), ("SemiBold", 600), ("Bold", 700), ("ExtraBold", 800)]
+
+
+def make_styles():
+    styles = []
+    for name, weight in WEIGHTS:
+        for italic in (False, True):
+            out = (name if name != "Regular" else "") + ("Italic" if italic else "") or "Regular"
+            ribbi = name in ("Regular", "Bold")
+            if ribbi:
+                legacy_sub = ("Bold " if name == "Bold" else "") + ("Italic" if italic else "")
+                legacy_sub = legacy_sub.strip() or "Regular"
+            else:
+                legacy_sub = "Italic" if italic else "Regular"
+            typo_sub = " ".join(p for p in (name if name != "Regular" or not italic else "",
+                                             "Italic" if italic else "") if p)
+            nerd_style = ("Bold" if weight >= 600 else "") + ("Italic" if italic else "") or "Regular"
+            styles.append(Style(out, "nerd" if ribbi else "plain", None if ribbi else nerd_style,
+                                "" if ribbi else f" {name}", legacy_sub, typo_sub))
+    return styles
+
+
+STYLES = make_styles()
 
 # never copy control / format characters
 SKIP_CPS = {0x0000, 0x000D, 0xFEFF}
@@ -104,6 +125,60 @@ def exact_glyph(src, src_gs, gname):
     glyph = pen.glyph()
     glyph.recalcBounds(None)
     return glyph
+
+
+def outline_key(font, gname):
+    """Comparable outline of a glyph (components resolved)."""
+    glyf = font["glyf"]
+    coords, end_pts, flags = glyf[gname].getCoordinates(glyf)
+    return list(coords), list(end_pts), bytes(f & 1 for f in flags)
+
+
+def nwid_alternates(font):
+    """Glyph -> its single-cell alternate from OpenMono's NWID ("narrow width") GSUB feature."""
+    out = {}
+    if "GSUB" not in font:
+        return out
+    table = font["GSUB"].table
+    lookups = table.LookupList.Lookup
+    for rec in table.FeatureList.FeatureRecord:
+        if rec.FeatureTag != "NWID":
+            continue
+        for li in rec.Feature.LookupListIndex:
+            lookup = lookups[li]
+            for st in lookup.SubTable:
+                sub = st.ExtSubTable if lookup.LookupType == 7 else st
+                if getattr(sub, "mapping", None):
+                    out.update(sub.mapping)
+    return out
+
+
+_NERD_CHANGES = {}
+
+
+def nerd_changes(nerd_path, ref_path):
+    """What OpenMono Nerd changes compared with plain OpenMono of the same style.
+
+    Returns (wider_or_narrower, redrawn): code points whose advance differs, and code points
+    with the same advance but a different outline (Nerd-patched symbols such as U+2665).
+    """
+    key = (str(nerd_path), str(ref_path))
+    if key not in _NERD_CHANGES:
+        nerd, ref = TTFont(nerd_path, lazy=True), TTFont(ref_path, lazy=True)
+        nc, rc = nerd.getBestCmap(), ref.getBestCmap()
+        nh, rh = nerd["hmtx"].metrics, ref["hmtx"].metrics
+        width, redrawn = [], []
+        for cp, g in nc.items():
+            if cp not in rc:
+                continue
+            if nh[g][0] != rh[rc[cp]][0]:
+                width.append(cp)
+            elif outline_key(nerd, g) != outline_key(ref, rc[cp]):
+                redrawn.append(cp)
+        _NERD_CHANGES[key] = (sorted(width), sorted(redrawn))
+        nerd.close()
+        ref.close()
+    return _NERD_CHANGES[key]
 
 
 class GlyphAdder:
@@ -147,37 +222,51 @@ class GlyphAdder:
         self.glyf.setGlyphOrder(self.order)
 
 
-def add_nerd_glyphs(adder, base_cmap, icons_path):
+def match_nerd(adder, base_cmap, nerd_path, ref_path):
     """Make a plain OpenMono weight match OpenMono Nerd's character set and cell widths.
 
-    * code points only OpenMono Nerd has (icons, braille, ...) are copied in unchanged;
-    * code points plain OpenMono draws double width (arrows, dashes, geometric shapes, ...)
-      but OpenMono Nerd draws in one cell are remapped to the Nerd glyph, because terminals
-      give those characters a single cell;
     * code points only plain OpenMono has are unmapped, so Maple fills them exactly as it
-      does for the Regular / Bold styles (every weight ends up with the same cell widths).
+      does for the Regular / Bold styles;
+    * symbols OpenMono Nerd draws in a different number of cells use this weight's own NWID
+      alternate when it has the right width;
+    * everything else OpenMono Nerd adds or redraws (icons, braille, Powerline, symbols
+      without an alternate) is copied unchanged from OpenMono Nerd.
     """
-    src = TTFont(icons_path, lazy=True)
-    src_gs, scmap = src.getGlyphSet(), src.getBestCmap()
-    sgdef = src["GDEF"].table if "GDEF" in src else None
-    sclass = sgdef.GlyphClassDef.classDefs if sgdef is not None and sgdef.GlyphClassDef else {}
+    nerd = TTFont(nerd_path, lazy=True)
+    nerd_gs, ncmap = nerd.getGlyphSet(), nerd.getBestCmap()
+    ngdef = nerd["GDEF"].table if "GDEF" in nerd else None
+    nclass = ngdef.GlyphClassDef.classDefs if ngdef is not None and ngdef.GlyphClassDef else {}
+    width_cps, redrawn_cps = nerd_changes(nerd_path, ref_path)
+    nwid = nwid_alternates(adder.font)
     base_hmtx = adder.hmtx.metrics
-    for cp in [cp for cp in base_cmap if cp not in scmap]:
+
+    for cp in [cp for cp in base_cmap if cp not in ncmap]:
         adder.unmap(cp)
         del base_cmap[cp]
-    added = sorted(cp for cp in scmap if cp not in base_cmap)
-    narrowed = sorted(cp for cp in scmap if cp in base_cmap
-                      and base_hmtx[base_cmap[cp]][0] != src["hmtx"][scmap[cp]][0])
+
+    native = 0
+    to_copy = {cp for cp in ncmap if cp not in base_cmap} | {cp for cp in redrawn_cps if cp in base_cmap}
+    for cp in width_cps:
+        if cp not in base_cmap:
+            continue
+        alt = nwid.get(base_cmap[cp])
+        if alt is not None and base_hmtx[alt][0] == nerd["hmtx"][ncmap[cp]][0]:
+            adder.map(cp, alt)
+            base_cmap[cp] = alt
+            native += 1
+        else:
+            to_copy.add(cp)
+
     copied = {}
-    for cp in added + narrowed:
-        g = scmap[cp]
+    for cp in sorted(to_copy):
+        g = ncmap[cp]
         if g not in copied:
-            adv, lsb = src["hmtx"][g]
-            copied[g] = adder.add(g, exact_glyph(src, src_gs, g), adv, lsb, sclass.get(g, 1))
+            adv, lsb = nerd["hmtx"][g]
+            copied[g] = adder.add(g, exact_glyph(nerd, nerd_gs, g), adv, lsb, nclass.get(g, 1))
         adder.map(cp, copied[g])
         base_cmap[cp] = copied[g]
-    src.close()
-    return len(added), len(narrowed)
+    nerd.close()
+    return {"nerd_copied": len(to_copy), "single_cell_native": native}
 
 
 def set_name(name_table, name_id, value):
@@ -191,7 +280,8 @@ def set_name(name_table, name_id, value):
         name_table.setName(value, name_id, 3, 1, 0x409)
 
 
-def build_style(style, base_path, icons_path, donor_path, out_path, version, fusion_copyright, fusion_url):
+def build_style(style, base_path, nerd_path, ref_path, donor_path, out_path, version, fusion_copyright,
+                fusion_url):
     t0 = time.time()
     base = TTFont(base_path)               # fully loaded: we modify it
     donor = TTFont(donor_path, lazy=True)  # read-only
@@ -200,8 +290,8 @@ def build_style(style, base_path, icons_path, donor_path, out_path, version, fus
     dmetrics = donor["hmtx"].metrics
     adder = GlyphAdder(base)
 
-    # 1. plain OpenMono weights: bring in the Nerd glyphs / single-cell symbols first
-    nerd_added, nerd_narrowed = add_nerd_glyphs(adder, bcmap, icons_path) if icons_path else (0, 0)
+    # 1. plain OpenMono weights: match OpenMono Nerd first
+    nerd_stats = match_nerd(adder, bcmap, nerd_path, ref_path) if nerd_path else {}
 
     # 2. Maple fills whatever is still missing (CJK etc.)
     dy = round((base["OS/2"].sCapHeight - donor["OS/2"].sCapHeight) / 2)
@@ -253,12 +343,9 @@ def build_style(style, base_path, icons_path, donor_path, out_path, version, fus
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     base.save(out_path)
-    result = {
-        "style": style.out, "weight": os2.usWeightClass, "dy": dy, "nerd_codepoints_added": nerd_added,
-        "narrowed_to_one_cell": nerd_narrowed,
-        "maple_codepoints_added": len(gap), "total_glyphs": len(adder.order),
-        "pathops_fallbacks": [f"U+{c:04X}" for c in fallbacks], "seconds": round(time.time() - t0, 1),
-    }
+    result = {"style": style.out, "weight": os2.usWeightClass, "dy": dy, **nerd_stats,
+              "maple_codepoints_added": len(gap), "total_glyphs": len(adder.order),
+              "pathops_fallbacks": [f"U+{c:04X}" for c in fallbacks], "seconds": round(time.time() - t0, 1)}
     base.close()
     donor.close()
     return result
@@ -267,11 +354,11 @@ def build_style(style, base_path, icons_path, donor_path, out_path, version, fus
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-dir", required=True, help="folder with OpenMonoNerd-*.ttf")
-    ap.add_argument("--plain-dir", default="", help="folder with OpenMono-*.ttf; enables Medium / SemiBold")
+    ap.add_argument("--plain-dir", default="", help="folder with OpenMono-*.ttf; enables the non-Nerd weights")
     ap.add_argument("--donor-dir", required=True, help="folder with MapleMonoNormal-NF-CN-*.ttf (or MapleMono-NF-CN-*)")
     ap.add_argument("--donor-prefix", default="MapleMonoNormal-NF-CN", help="donor file prefix")
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--styles", default="", help="comma-separated subset of styles to build, e.g. Medium,SemiBold")
+    ap.add_argument("--styles", default="", help="comma-separated subset of styles to build, e.g. Thin,Medium")
     ap.add_argument("--version", default="1.000", help="fused font version, e.g. 1.1001.79")
     ap.add_argument("--fusion-copyright", default="", help="extra copyright line for the fusion author")
     ap.add_argument("--fusion-url", default="", help="project URL written to name ID 11")
@@ -287,17 +374,18 @@ def main():
             if plain_dir is None:
                 print(f"skip {style.out}: needs --plain-dir (plain OpenMono)", flush=True)
                 continue
-            bp = plain_dir / f"OpenMono-{style.base_style}.ttf"
-            ip = base_dir / f"OpenMonoNerd-{style.icons_from}.ttf"
+            bp = plain_dir / f"OpenMono-{style.out}.ttf"
+            np_ = base_dir / f"OpenMonoNerd-{style.nerd_style}.ttf"
+            rp = plain_dir / f"OpenMono-{style.nerd_style}.ttf"
         else:
-            bp = base_dir / f"OpenMonoNerd-{style.base_style}.ttf"
-            ip = None
-        dp = donor_dir / f"{a.donor_prefix}-{style.donor_style}.ttf"
-        for p in (bp, ip, dp):
+            bp = base_dir / f"OpenMonoNerd-{style.out}.ttf"
+            np_ = rp = None
+        dp = donor_dir / f"{a.donor_prefix}-{style.out}.ttf"
+        for p in (bp, np_, rp, dp):
             if p is not None and not p.exists():
                 sys.exit(f"missing input: {p}")
         op = out_dir / f"{PS_FAMILY}-{style.out}.ttf"
-        print(build_style(style, bp, ip, dp, op, a.version, a.fusion_copyright, a.fusion_url), flush=True)
+        print(build_style(style, bp, np_, rp, dp, op, a.version, a.fusion_copyright, a.fusion_url), flush=True)
 
 
 if __name__ == "__main__":
