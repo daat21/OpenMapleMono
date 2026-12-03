@@ -1,0 +1,9 @@
+# build inputs / outputs (fonts are published as GitHub Release assets, not committed)
+fonts/
+dist/
+src/
+*.ttf
+*.otf
+*.zip
+*.sha256
+__pycache__/

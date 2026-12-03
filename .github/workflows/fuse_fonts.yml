@@ -1,0 +1,205 @@
+name: Fuse Fonts
+
+on:
+  schedule:
+    - cron: "23 */6 * * *" # check upstream releases every 6 hours
+  push:
+    branches:
+      - main
+    paths:
+      - build_openmaple.py
+      - .github/workflows/fuse_fonts.yml
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Skip the update check and rebuild the latest upstream versions
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fuse-fonts
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  OPENMONO_REPO: anomalyco/openmono
+  OPENMONO_ASSET: OpenMonoNerd
+  MAPLE_REPO: subframe7536/maple-font
+  MAPLE_ASSET: MapleMonoNormal-NF-CN-unhinted
+  MAPLE_PREFIX: MapleMonoNormal-NF-CN
+  FUSION_ID: OpenMapleMono
+  FUSION_NAME: Open Maple Mono
+  FUSION_URL: ${{ github.server_url }}/${{ github.repository }}
+  FUSION_COPYRIGHT: Copyright 2026 daat21 (${{ github.server_url }}/${{ github.repository }})
+
+jobs:
+  check:
+    name: Check Upstream Releases
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      openmono_tag: ${{ steps.check.outputs.openmono_tag }}
+      maple_tag: ${{ steps.check.outputs.maple_tag }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Check upstream releases
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          OPENMONO_TAG="$(gh api "repos/$OPENMONO_REPO/releases/latest" --jq .tag_name)"
+          MAPLE_TAG="$(gh api "repos/$MAPLE_REPO/releases/latest" --jq .tag_name)"
+          # e.g. OpenMono v1.001 + Maple v7.9 -> 1.1001.79 (same scheme as Fusion-JetBrainsMapleMono)
+          VERSION="1.$(tr -dc 0-9 <<< "$OPENMONO_TAG").$(tr -dc 0-9 <<< "$MAPLE_TAG")"
+          TAG="v$VERSION"
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then EXISTS=true; else EXISTS=false; fi
+          if [[ "$EXISTS" == false || "$EVENT" == push || "$FORCE" == true ]]; then BUILD=true; else BUILD=false; fi
+
+          {
+            echo "openmono_tag=$OPENMONO_TAG"
+            echo "maple_tag=$MAPLE_TAG"
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "build=$BUILD"
+          } >> "$GITHUB_OUTPUT"
+          echo "OpenMono $OPENMONO_TAG + Maple Mono $MAPLE_TAG -> $TAG (release exists: $EXISTS, build: $BUILD)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # GitHub disables schedules in public repos after 60 days without commits.
+      # Commit only when the repo has been idle for 45+ days, instead of on every run.
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        run: |
+          set -euo pipefail
+          IDLE_DAYS=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          echo "Days since last commit: $IDLE_DAYS"
+          if (( IDLE_DAYS >= 45 )); then
+            NOW="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
+            sed -i "s|\(<!--LAST_CHECK-->\).*\(<!--LAST_CHECK-->\)|\1$NOW\2|" README.md
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "Keep scheduled builds alive: $NOW"
+            git push
+          fi
+
+  fuse:
+    name: Fuse & Release
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      OPENMONO_TAG: ${{ needs.check.outputs.openmono_tag }}
+      MAPLE_TAG: ${{ needs.check.outputs.maple_tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: python -m pip install --disable-pip-version-check "fonttools==4.69.1" "skia-pathops==0.9.2"
+
+      - name: Download upstream fonts
+        run: |
+          set -euo pipefail
+          mkdir -p src
+          gh release download "$OPENMONO_TAG" -R "$OPENMONO_REPO" -p "$OPENMONO_ASSET-*.zip" -D src
+          gh release download "$MAPLE_TAG" -R "$MAPLE_REPO" -p "$MAPLE_ASSET.zip" -p "$MAPLE_ASSET.sha256" -D src
+          echo "$(tr -d ' \r\n' < "src/$MAPLE_ASSET.sha256")  src/$MAPLE_ASSET.zip" | sha256sum -c -
+
+          unzip -q src/"$OPENMONO_ASSET"-*.zip -d src/openmono
+          unzip -q "src/$MAPLE_ASSET.zip" -d src/maple
+
+          BASE_FILE="$(find src/openmono -name "$OPENMONO_ASSET-Regular.ttf" | head -n 1)"
+          DONOR_FILE="$(find src/maple -name "$MAPLE_PREFIX-Regular.ttf" | head -n 1)"
+          if [[ -z "$BASE_FILE" || -z "$DONOR_FILE" ]]; then
+            echo "::error::Upstream release layout changed: cannot find the Regular TTFs"
+            exit 1
+          fi
+          {
+            echo "BASE_DIR=$(dirname "$BASE_FILE")"
+            echo "DONOR_DIR=$(dirname "$DONOR_FILE")"
+            echo "OPENMONO_LICENSES=$(find src/openmono -type d -name licenses | head -n 1)"
+          } >> "$GITHUB_ENV"
+
+      - name: Fuse fonts
+        run: |
+          python -I -X utf8 build_openmaple.py \
+            --base-dir "$BASE_DIR" \
+            --donor-dir "$DONOR_DIR" \
+            --donor-prefix "$MAPLE_PREFIX" \
+            --out-dir "dist/$FUSION_ID" \
+            --version "$VERSION" \
+            --fusion-copyright "$FUSION_COPYRIGHT" \
+            --fusion-url "$FUSION_URL"
+
+      - name: Verify fonts
+        run: |
+          python -I -X utf8 - <<'EOF'
+          import os, pathlib, sys
+          from fontTools.ttLib import TTFont
+          out = pathlib.Path("dist") / os.environ["FUSION_ID"]
+          files = sorted(out.glob("*.ttf"))
+          assert len(files) == 4, files
+          for p in files:
+              f = TTFont(p)
+              cmap, hm = f.getBestCmap(), f["hmtx"].metrics
+              checks = {
+                  "family name": f["name"].getDebugName(1) == os.environ["FUSION_NAME"],
+                  "glyph count < 65535": f["maxp"].numGlyphs < 65535,
+                  "'A' is 600 wide": hm[cmap[ord("A")]][0] == 600,
+                  "CJK U+6211 is 1200 wide": ord("我") in cmap and hm[cmap[ord("我")]][0] == 1200,
+                  "fullwidth comma is 1200 wide": hm[cmap[0xFF0C]][0] == 1200,
+                  "Nerd icon U+E0A0 kept": 0xE0A0 in cmap,
+                  "xAvgCharWidth == 600": f["OS/2"].xAvgCharWidth == 600,
+                  "isFixedPitch": f["post"].isFixedPitch == 1,
+              }
+              failed = [k for k, ok in checks.items() if not ok]
+              print(f"{p.name}: {f['maxp'].numGlyphs} glyphs, {len(cmap)} code points", "FAILED: " + ", ".join(failed) if failed else "OK")
+              if failed:
+                  sys.exit(1)
+          EOF
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          cp OFL.txt "dist/$FUSION_ID/OFL.txt"
+          if [[ -n "$OPENMONO_LICENSES" ]]; then cp -r "$OPENMONO_LICENSES" "dist/$FUSION_ID/licenses"; fi
+          (cd dist && zip -r -q "../$FUSION_ID.zip" "$FUSION_ID")
+          sha256sum "$FUSION_ID.zip" | cut -d ' ' -f 1 > "$FUSION_ID.sha256"
+          unzip -l "$FUSION_ID.zip"
+
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          NOTES="$(cat <<EOF
+          Fused with [OpenMono Nerd $OPENMONO_TAG](https://github.com/$OPENMONO_REPO/releases/tag/$OPENMONO_TAG) & [Maple Mono $MAPLE_TAG](https://github.com/$MAPLE_REPO/releases/tag/$MAPLE_TAG) (\`$MAPLE_ASSET\`)
+
+          Built with [workflow run #$GITHUB_RUN_NUMBER]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
+
+          下载 \`$FUSION_ID.zip\`，解压后安装 \`*.ttf\` 即可。
+          EOF
+          )"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$FUSION_ID.zip" "$FUSION_ID.sha256" -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$FUSION_ID.zip" "$FUSION_ID.sha256" -R "$GITHUB_REPOSITORY" \
+              --title "$FUSION_NAME $VERSION" --notes "$NOTES" --latest
+          fi
