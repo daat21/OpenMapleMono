@@ -121,8 +121,10 @@ jobs:
           set -euo pipefail
           mkdir -p src
           gh release download "$OPENMONO_TAG" -R "$OPENMONO_REPO" -p "$OPENMONO_ASSET-*.zip" -p "$OPENMONO_PLAIN_ASSET-*.zip" -D src
-          gh release download "$MAPLE_TAG" -R "$MAPLE_REPO" -p "$MAPLE_ASSET.zip" -p "$MAPLE_ASSET.sha256" -D src
-          echo "$(tr -d ' \r\n' < "src/$MAPLE_ASSET.sha256")  src/$MAPLE_ASSET.zip" | sha256sum -c -
+          gh release download "$MAPLE_TAG" -R "$MAPLE_REPO" -p "$MAPLE_ASSET.zip" -D src
+          # Maple Mono stopped shipping .sha256 files in v8.0: use the digest GitHub computes for every asset
+          MAPLE_SHA="$(gh api "repos/$MAPLE_REPO/releases/tags/$MAPLE_TAG" --jq ".assets[] | select(.name == \"$MAPLE_ASSET.zip\") | .digest // \"\" | ltrimstr(\"sha256:\")")"
+          echo "$MAPLE_SHA  src/$MAPLE_ASSET.zip" | sha256sum -c -
 
           unzip -q src/"$OPENMONO_ASSET"-*.zip -d src/openmono
           # only the normal-width styles we need from the 90-style plain OpenMono package: weights
